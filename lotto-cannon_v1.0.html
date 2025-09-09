@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>대포 추첨 (이름=가변, 칸수=160px)</title>
+<style>
+  :root{
+    --bg:#0b0f19; --panel:#e3e7f3; --grid:#cfd6ea; --head:#8aa2d3; --text:#0a0c12;
+    --accent:#ffcc33; --accent2:#ff9e2c;
+  }
+  *{box-sizing:border-box}
+  html, body { height: 100%; }
+  body{
+    margin:0; background:var(--bg);
+    font:14px/1.35 ui-sans-serif,system-ui,Pretendard,Apple SD Gothic Neo,Segoe UI,Roboto;
+    overflow:hidden; /* 페이지 스크롤 금지 (표만 스크롤) */
+  }
+
+  /* 화면 절반 분할 + 안정 높이 */
+  .layout{
+    display:grid; grid-template-columns:1fr 1fr;
+    height:100dvh;
+  }
+  .layout > * { min-height:0; } /* 내부 스크롤 허용 */
+
+  /* LEFT */
+  #stageWrap{position:relative; overflow:hidden; min-height:100%;}
+  canvas{width:100%; height:100%; display:block}
+  #fireBtn{
+    position:absolute; transform:translate(-50%,-50%);
+    min-width:64px; min-height:64px; border-radius:999px; border:2px solid rgba(0,0,0,.2);
+    font-weight:800; letter-spacing:.5px; cursor:pointer;
+    background:radial-gradient(circle at 40% 35%, #ffe27a 0%, #ffd34d 50%, #ffc233 100%);
+    color:#000; box-shadow:0 8px 20px rgba(0,0,0,.25);
+  }
+  #toast{
+    position:absolute; left:50%; top:12%; transform:translateX(-50%);
+    padding:8px 12px; background:rgba(255,255,255,.9); color:#000; border-radius:10px; font-weight:700; display:none;
+  }
+
+  /* RIGHT (참가자 패널: 표만 스크롤) */
+  aside{
+    background:linear-gradient(#f1f3fb,#e6ebfa);
+    border-left:4px solid #a5b4e4;
+    display:flex; flex-direction:column; min-height:0;
+  }
+  .panel{padding:14px 14px 8px}
+  /* ▼ 위치는 그대로(이름 왼쪽, 칸수 오른쪽), 크기만 교체: 이름=가변, 칸수=160px */
+  .grid2{display:grid; grid-template-columns:1fr 160px; gap:8px}
+  input{
+    height:36px; border:1px solid #cdd5f0; border-radius:10px; padding:0 10px; background:#fff; color:#111
+  }
+  .tblWrap{flex:1; overflow:auto; padding:10px 14px}
+  table{width:100%; border-collapse:collapse; background:#eef2ff}
+  th,td{border:1px solid #c5cde6; padding:10px 8px; text-align:center}
+  th{background:#8aa2d3; color:#fff; font-size:13px; position:sticky; top:0}
+  tr.hit td{background:#d7ffe7 !important; font-weight:800}
+  .muted{color:#4b5563; font-size:12px; margin-top:6px}
+  .rowbtn{display:flex; gap:6px; justify-content:center}
+  .danger{background:#ffdddd; border:1px solid #ffb3b3}
+</style>
+</head>
+<body>
+<div class="layout">
+  <!-- LEFT -->
+  <section id="stageWrap">
+    <canvas id="stage"></canvas>
+    <button id="fireBtn" aria-label="발사">발사</button>
+    <div id="toast"></div>
+  </section>
+
+  <!-- RIGHT: 참가자 패널 -->
+  <aside>
+    <div class="panel">
+      <div class="grid2">
+        <input id="nameInp" placeholder="참가자 이름 (Enter=추가)" />
+        <input id="countInp" type="number" min="1" step="1" placeholder="칸 수 (미입력=1) 후 Enter" />
+      </div>
+      <div class="muted" id="summary">총 번호: 0 (범위 없음)</div>
+    </div>
+
+    <div class="tblWrap" id="tblWrap">
+      <table id="ptbl">
+        <thead>
+          <tr><th style="width:35%">참가자</th><th style="width:30%">숫자</th><th style="width:15%">칸수</th><th>관리</th></tr>
+        </thead>
+        <tbody id="tbody"></tbody>
+      </table>
+    </div>
+  </aside>
+</div>
+
+<script>
+(() => {
+  // ===== 설정: 기본 중복 허용 =====
+  const ALLOW_DUPLICATES = true;
+
+  // ---------------- State ----------------
+  const participants = [];          // [{name, count}]
+  let total = 0;
+  let ranges = [];                  // [{name, start, end}]
+  const drawn = new Set();          // 중복 금지 모드에서만 사용
+
+  // ---------------- DOM ----------------
+  const canvas = document.getElementById('stage');
+  const ctx = canvas.getContext('2d');
+  const fireBtn = document.getElementById('fireBtn');
+  const toast = document.getElementById('toast');
+  const nameInp = document.getElementById('nameInp');
+  const countInp = document.getElementById('countInp');
+  const tbody = document.getElementById('tbody');
+  const summary = document.getElementById('summary');
+  const tblWrap = document.getElementById('tblWrap');
+
+  // ---------------- Layout / Draw ----------------
+  function resize(){
+    const host = canvas.parentElement;                 // stageWrap 기준
+    const r = host.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+
+    const w = Math.max(640, Math.floor((r.width  || window.innerWidth/2) * dpr));
+    const h = Math.max(420, Math.floor((r.height || window.innerHeight)   * dpr));
+
+    canvas.width = w;
+    canvas.height = h;
+
+    draw();
+    placeFireButton();
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function draw(highlight){
+    const w=canvas.width, h=canvas.height;
+
+    // sky
+    const g = ctx.createLinearGradient(0,0,0,h);
+    g.addColorStop(0,'#4e80d9'); g.addColorStop(.5,'#7fa5e6'); g.addColorStop(1,'#b8cff5');
+    ctx.fillStyle=g; ctx.fillRect(0,0,w,h);
+
+    // hills
+    ctx.fillStyle='#1f9a4b';
+    ctx.beginPath(); ctx.moveTo(0,h*.68); ctx.quadraticCurveTo(w*.35,h*.62,w*.6,h*.70);
+    ctx.quadraticCurveTo(w*.8,h*.77,w,h*.72); ctx.lineTo(w,h); ctx.lineTo(0,h); ctx.closePath(); ctx.fill();
+    ctx.fillStyle='#39c16b';
+    ctx.beginPath(); ctx.moveTo(0,h*.78); ctx.quadraticCurveTo(w*.25,h*.74,w*.5,h*.82);
+    ctx.quadraticCurveTo(w*.75,h*.90,w,h*.83); ctx.lineTo(w,h); ctx.lineTo(0,h); ctx.closePath(); ctx.fill();
+
+    // cannon
+    const cx=w*.5, cy=h*.78, r=Math.min(w,h)*.08;
+    ctx.save(); ctx.translate(cx,cy);
+    ctx.fillStyle='#f9a825';
+    ctx.beginPath(); ctx.moveTo(-r*.55,r*.8); ctx.lineTo(r*.55,r*.8); ctx.lineTo(r*.42,-r*.8); ctx.lineTo(-r*.42,-r*.8);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle='#ffc04d'; ctx.fillRect(-r*.30,-r*.95,r*.60,r*.22);
+    ctx.globalAlpha=.2; ctx.fillStyle='#000'; ctx.fillRect(-r*.55,-r*.1,r*1.1,r*.12); ctx.globalAlpha=1;
+    ctx.restore();
+
+    if(highlight){
+      ctx.save();
+      ctx.translate(w*.5, h*.36);
+      ctx.fillStyle='rgba(255,255,255,.9)';
+      roundRect(ctx,-120,-30,240,60,16,true,false);
+      ctx.fillStyle='#000';
+      ctx.font = `bold ${Math.max(16, Math.min(28, w*0.02))}px ui-sans-serif`;
+      ctx.textAlign='center'; ctx.textBaseline='middle';
+      ctx.fillText(`당첨: ${highlight.num} (${highlight.owner})`,0,0);
+      ctx.restore();
+    }
+  }
+  function roundRect(ctx,x,y,w,h,r,fill,stroke){
+    if(w<2*r) r=w/2; if(h<2*r) r=h/2;
+    ctx.beginPath();
+    ctx.moveTo(x+r,y);
+    ctx.arcTo(x+w,y,x+w,y+h,r);
+    ctx.arcTo(x+w,y+h,x,y+h,r);
+    ctx.arcTo(x,y+h,x,y,r);
+    ctx.arcTo(x,y,x+w,y,r);
+    if(fill) ctx.fill(); if(stroke) ctx.stroke();
+  }
+  function placeFireButton(){
+    const rect = canvas.parentElement.getBoundingClientRect();
+    const cx = rect.left + rect.width*0.5;
+    const cy = rect.top  + rect.height*0.78 - rect.height*0.085;
+    fireBtn.style.left = cx+'px'; fireBtn.style.top = cy+'px';
+  }
+
+  // ---------------- Model helpers ----------------
+  function recomputeRanges(){
+    ranges = [];
+    let cur = 1;
+    for(const p of participants){
+      const start = cur, end = cur + p.count - 1;
+      ranges.push({name:p.name, start, end});
+      cur = end + 1;
+    }
+    total = cur - 1;
+    if(!ALLOW_DUPLICATES){
+      drawn.forEach(n=>{ if(n<1 || n>total) drawn.delete(n); });
+    }
+    renderTable();
+    draw();
+  }
+  function findOwner(num){
+    for(const r of ranges){ if(num>=r.start && num<=r.end) return r.name; }
+    return '-';
+  }
+  function randInt(min,max){ return Math.floor(Math.random()*(max-min+1))+min; }
+
+  // ---------------- UI: table render ----------------
+  function renderTable(hitNum){
+    tbody.innerHTML='';
+    ranges.forEach((r,i)=>{
+      const p = participants[i];
+      const tr = document.createElement('tr');
+      if(hitNum && hitNum>=r.start && hitNum<=r.end) tr.classList.add('hit');
+
+      const tdN = document.createElement('td'); tdN.textContent = r.name;
+      const tdR = document.createElement('td'); tdR.textContent = `${r.start} ~ ${r.end}`;
+      const tdC = document.createElement('td'); tdC.textContent = p.count;
+
+      const tdAct = document.createElement('td');
+      const wrap = document.createElement('div'); wrap.className='rowbtn';
+      const btnMinus = document.createElement('button'); btnMinus.textContent='-1'; btnMinus.title='칸수 -1'; btnMinus.className='ghost';
+      const btnPlus  = document.createElement('button'); btnPlus.textContent='+1'; btnPlus.title='칸수 +1'; btnPlus.className='ghost';
+      const btnDel   = document.createElement('button'); btnDel.textContent='x'; btnDel.title='삭제'; btnDel.setAttribute('aria-label','삭제'); btnDel.className='danger';
+
+      btnMinus.onclick = ()=>{ if(p.count>1){ p.count--; recomputeRanges(); } };
+      btnPlus.onclick  = ()=>{ p.count++; recomputeRanges(); };
+      btnDel.onclick   = ()=>{ participants.splice(i,1); recomputeRanges(); };
+
+      wrap.appendChild(btnMinus); wrap.appendChild(btnPlus); wrap.appendChild(btnDel);
+      tdAct.appendChild(wrap);
+
+      tr.appendChild(tdN); tr.appendChild(tdR); tr.appendChild(tdC); tr.appendChild(tdAct);
+      tbody.appendChild(tr);
+    });
+    summary.textContent = total ? `총 번호: ${total} (범위 1 ~ ${total})` : '총 번호: 0 (범위 없음)';
+  }
+
+  // ---------------- Actions (Enter로만 추가) ----------------
+  function addParticipantBottom(name, count){
+    if(!name || !count || count<1) return;
+    const exist = participants.find(x=>x.name===name);
+    if(exist){ exist.count += count; }
+    else { participants.push({name, count}); }
+    recomputeRanges();
+    // 새 행이 보이도록 표 스크롤을 맨 아래로
+    tblWrap.scrollTop = tblWrap.scrollHeight;
+  }
+
+  // 이름 입력 Enter → count 입력값 있으면 그 값, 없으면 1
+  nameInp.addEventListener('keydown', (e)=>{
+    if(e.key === 'Enter'){
+      e.preventDefault();
+      const name = nameInp.value.trim();
+      const cnt  = parseInt(countInp.value,10) || 1;
+      if(!name) return;
+      addParticipantBottom(name, cnt);
+      nameInp.value=''; countInp.value='';
+    }
+  });
+
+  // 칸 수 입력 Enter → 이름과 함께 추가
+  countInp.addEventListener('keydown', (e)=>{
+    if(e.key === 'Enter'){
+      e.preventDefault();
+      const name = nameInp.value.trim();
+      const cnt  = parseInt(countInp.value,10) || 1;
+      if(!name) return;
+      addParticipantBottom(name, cnt);
+      nameInp.value=''; countInp.value='';
+    }
+  });
+
+  // ---------------- Fire ----------------
+  fireBtn.onclick = ()=>{
+    if(total===0) return;
+    let num;
+    if(ALLOW_DUPLICATES){
+      num = randInt(1,total);
+    }else{
+      if(drawn.size>=total){ showToast('모든 번호가 소진되었습니다.'); return; }
+      do{ num = randInt(1,total); } while(drawn.has(num));
+      drawn.add(num);
+    }
+    const owner = findOwner(num);
+    animateShot(num, owner);
+  };
+
+  function showToast(msg){
+    toast.textContent = msg; toast.style.display='block';
+    setTimeout(()=>toast.style.display='none',1400);
+  }
+
+  // ---------------- Animation ----------------
+  function animateShot(targetNum, owner){
+    const w=canvas.width, h=canvas.height;
+    const sx = w*.5, sy = h*.78 - h*.085;
+    const ex = w*.5, ey = h*.36;
+    const mx = (sx+ex)/2, my = Math.min(sy,ey) - Math.min(180, Math.abs(ey-sy)*0.8);
+
+    const t0 = performance.now(), dur = 900;
+    function step(now){
+      let t = (now - t0) / dur; if(t>1) t=1;
+      const x = (1-t)*(1-t)*sx + 2*(1-t)*t*mx + t*t*ex;
+      const y = (1-t)*(1-t)*sy + 2*(1-t)*t*my + t*t*ey;
+
+      draw();
+      ctx.beginPath(); ctx.arc(x,y,8,0,Math.PI*2); ctx.fillStyle='#ffd166'; ctx.fill();
+      ctx.globalAlpha=.25; ctx.beginPath(); ctx.arc((sx+x)/2,(sy+y)/2, 14*(1-t)+2, 0, Math.PI*2); ctx.fillStyle='#a3b1ff'; ctx.fill(); ctx.globalAlpha=1;
+
+      if(t<1) requestAnimationFrame(step);
+      else{ draw({num:targetNum, owner}); renderTable(targetNum); showToast(`번호 ${targetNum} → ${owner}`); }
+    }
+    requestAnimationFrame(step);
+  }
+
+  // ---------------- Demo ----------------
+  ['참가자1','참가자2','참가자3','참가자4','참가자5'].forEach((n,i)=>participants.push({name:n, count:i+1}));
+  recomputeRanges();
+
+})();
+</script>
+</body>
+</html>
